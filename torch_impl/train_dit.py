@@ -69,7 +69,7 @@ def train_chunk(
     total_ce = torch.zeros((), device=device)
     total_unif = torch.zeros((), device=device)
 
-    for _ in range(n_steps):
+    for step in range(n_steps):
         batch_idx = torch.randint(0, n_data, (batch_size,), device=device, generator=generator)
         batch_ids = all_ids[batch_idx]
         loss, (l_diag, l_slim, l_ce, l_unif) = train_step(

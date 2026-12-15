@@ -1,7 +1,6 @@
 #!/bin/bash -l
 #SBATCH --job-name=sblm-torch-10k
 #SBATCH --partition=quick,short
-#SBATCH --constraint="A100|L40S"
 #SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=32G
@@ -38,9 +37,13 @@ nvidia-smi
     --steps 10000 \
     --eval-every 500 \
     --lr 2e-4 \
+    --muon-lr-scale 0.25 \
+    --ema-decay 0.999 \
     --dataset-size 500000 \
     --optimizer stiefel-muon \
     --qk-norm \
+    --compile \
+    --bf16 \
     --checkpoint-dir "$OUT_DIR/ckpt" \
     --resume \
     --save-samples "$OUT_DIR/generated_samples.json"

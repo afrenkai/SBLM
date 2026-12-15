@@ -2,7 +2,7 @@ import math
 import torch
 from torch import Tensor
 
-from cutlass_attn import CutlassAttentionJVP, cutlass_attn_available
+from cutlass_attn import cutlass_attention, cutlass_attn_available
 
 
 def ref_attn(q: Tensor, k: Tensor, v: Tensor, scale: float) -> Tensor:
@@ -22,7 +22,7 @@ def run_case(B: int, H: int, L: int, D: int, dtype: torch.dtype) -> None:
     dv = torch.randn(B, H, L, D, device="cuda", dtype=dtype, generator=g)
 
     def cutlass_fn(q_, k_, v_):
-        return CutlassAttentionJVP.apply(q_.contiguous(), k_.contiguous(), v_.contiguous(), scale)[0]
+        return cutlass_attention(q_, k_, v_, scale)
 
     # 1. Forward + JVP parity against float64-reference cast back, or float32 exact
     with torch.no_grad():

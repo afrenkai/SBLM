@@ -1,11 +1,10 @@
 #!/bin/bash -l
 #SBATCH --job-name=sblm-torch-overnight
-#SBATCH --partition=short,long
-#SBATCH --constraint="A100|L40S"
+#SBATCH --partition=quick,short,long
 #SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=32G
-#SBATCH --time=20:00:00
+#SBATCH --time=06:00:00
 #SBATCH --output=/scratch/%u/sblm_torch_overnight/overnight_%j.log
 #SBATCH --error=/scratch/%u/sblm_torch_overnight/overnight_%j.err
 
@@ -35,7 +34,7 @@ nvidia-smi
     --depth 12 \
     --n-heads 8 \
     --batch-size 128 \
-    --steps 150000 \
+    --steps 100000 \
     --eval-every 2000 \
     --lr 2e-4 \
     --muon-lr-scale 0.25 \
@@ -44,6 +43,7 @@ nvidia-smi
     --optimizer stiefel-muon \
     --qk-norm \
     --compile \
+    --bf16 \
     --checkpoint-dir "$OUT_DIR/ckpt" \
     --resume \
     --save-samples "$OUT_DIR/generated_samples.json"

@@ -50,8 +50,6 @@ def stiefel_retraction(matrices: Tensor) -> Tensor:
 
 
 class StiefelMuon(torch.optim.Optimizer):
-    """Stiefel manifold Muon optimizer (ported from better-delphi)."""
-
     def __init__(
         self,
         parameters: list[nn.Parameter],
@@ -156,7 +154,6 @@ class StiefelMuon(torch.optim.Optimizer):
 
 
 def _ensure_jit_runtime() -> None:
-    """Ensure ninja and CUDA runtime libs are visible to FlashInfer JIT."""
     py_bin = str(Path(sys.executable).parent)
     if py_bin not in os.environ.get("PATH", ""):
         os.environ["PATH"] = f"{py_bin}:{os.environ.get('PATH', '')}"
@@ -196,7 +193,6 @@ def configure_optimizers(
     weight_decay: float = 1e-2,
     muon_cfg: MuonConfig | None = None,
 ) -> list[torch.optim.Optimizer]:
-    """Split hidden 2D matrices onto StiefelMuon / Muon and 1D/embeddings onto AdamW."""
     if muon_cfg is None:
         return [torch.optim.AdamW(list(model.parameters()) + [emb_weight], lr=lr, weight_decay=weight_decay)]
 
@@ -223,6 +219,7 @@ def configure_optimizers(
             {"params": no_decay, "weight_decay": 0.0},
         ],
         lr=lr,
+        fused=emb_weight.is_cuda,
     )
     if not matrix_weights:
         return [adamw]

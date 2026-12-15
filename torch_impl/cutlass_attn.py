@@ -5,7 +5,9 @@ from pathlib import Path
 import shutil
 import sys
 import torch
+import torch.nn.functional as F
 from torch import Tensor
+from torch.autograd import forward_ad as fwAD
 from torch.utils.cpp_extension import load
 
 
@@ -56,16 +58,12 @@ def _load_cutlass_ext():
             "CUTLASS headers not found. Install flashinfer-python or set CUTLASS_PATH."
         )
     src = Path(__file__).with_name("cutlass_attn_jvp.cu")
+    major, minor = torch.cuda.get_device_capability()
     return load(
-        name="sblm_cutlass_attn_jvp",
+        name=f"sblm_cutlass_attn_jvp_sm{major}{minor}",
         sources=[str(src)],
         extra_include_paths=[cutlass_inc],
-        extra_cuda_cflags=[
-            "-O3",
-            "--use_fast_math",
-            "-gencode=arch=compute_80,code=sm_80",
-            "-gencode=arch=compute_80,code=compute_80",
-        ],
+        extra_cuda_cflags=["-O3", "--use_fast_math"],
         verbose=False,
     )
 
@@ -140,45 +138,78 @@ def _(
     return torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
 
 
-class CutlassAttentionJVP(torch.autograd.Function):
-    @staticmethod
-    def forward(q: Tensor, k: Tensor, v: Tensor, scale: float) -> tuple[Tensor, Tensor]:
-        return _op_fwd(q, k, v, scale)
+def _setup_fwd_ctx(ctx, inputs, output) -> None:
+    q, k, v, scale = inputs
+    out, lse = output
+    ctx.save_for_backward(q, k, v, out, lse)
+    ctx.scale = scale
 
-    @staticmethod
-    def setup_context(ctx, inputs, output) -> None:
-        q, k, v, scale = inputs
-        out, lse = output
-        ctx.set_materialize_grads(False)
-        ctx.mark_non_differentiable(lse)
-        ctx.save_for_backward(q, k, v, out, lse)
-        ctx.save_for_forward(q, k, v, out, lse)
-        ctx.scale = scale
 
-    @staticmethod
-    def jvp(ctx, dq: Tensor | None, dk: Tensor | None, dv: Tensor | None, _dscale):
-        q, k, v, out, lse = ctx.saved_for_forward
-        dq = torch.zeros_like(q) if dq is None else dq.contiguous()
-        dk = torch.zeros_like(k) if dk is None else dk.contiguous()
-        dv = torch.zeros_like(v) if dv is None else dv.contiguous()
-        dout = _op_jvp(q, k, v, dq, dk, dv, out, lse, ctx.scale)
-        return dout, None
+def _bwd_fwd(ctx, grad_out: Tensor | None, _grad_lse):
+    if grad_out is None:
+        return None, None, None, None
+    q, k, v, out, lse = ctx.saved_tensors
+    dq, dk, dv = _op_bwd(q, k, v, out, lse, grad_out.contiguous(), ctx.scale)
+    return dq, dk, dv, None
 
-    @staticmethod
-    def backward(ctx, grad_out: Tensor | None, _grad_lse):
-        if grad_out is None:
-            return None, None, None, None
-        q, k, v, out, lse = ctx.saved_tensors
-        dq, dk, dv = _op_bwd(q, k, v, out, lse, grad_out.contiguous(), ctx.scale)
-        return dq, dk, dv, None
+
+_op_fwd.register_autograd(_bwd_fwd, setup_context=_setup_fwd_ctx)
 
 
 def cutlass_attention(q: Tensor, k: Tensor, v: Tensor, scale: float) -> Tensor:
-    """Fused SM80 CUTLASS/CuTe attention with native forward-mode JVP and backward."""
+    """Attention dispatching non-dual calls to Flash/SDPA and dual calls to CUTLASS/CuTe fwAD."""
     if q.is_cuda and cutlass_attn_available():
-        return CutlassAttentionJVP.apply(
-            q.contiguous(), k.contiguous(), v.contiguous(), float(scale)
-        )[0]
+        qp, qt = fwAD.unpack_dual(q)
+        kp, kt = fwAD.unpack_dual(k)
+        vp, vt = fwAD.unpack_dual(v)
+        if qt is None and kt is None and vt is None:
+            return F.scaled_dot_product_attention(qp, kp, vp, scale=scale)
+        qc, kc, vc = qp.contiguous(), kp.contiguous(), vp.contiguous()
+        out, lse = _op_fwd(qc, kc, vc, float(scale))
+        with torch.no_grad():
+            dq = torch.zeros_like(qc) if qt is None else qt.contiguous()
+            dk = torch.zeros_like(kc) if kt is None else kt.contiguous()
+            dv = torch.zeros_like(vc) if vt is None else vt.contiguous()
+            dout = _op_jvp(qc, kc, vc, dq, dk, dv, out, lse, float(scale))
+        return fwAD.make_dual(out, dout)
     attn_logits = torch.einsum("bhid,bhjd->bhij", q, k) * scale
     attn_weights = torch.softmax(attn_logits, dim=-1)
     return torch.einsum("bhij,bhjd->bhid", attn_weights, v)
+
+
+def cutlass_attention_jvp(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    dq: Tensor,
+    dk: Tensor,
+    dv: Tensor,
+    scale: float,
+) -> tuple[Tensor, Tensor]:
+    """Explicit plain-tensor `(out, dout)` attention JVP compatible with full-graph torch.compile."""
+    if q.is_cuda and cutlass_attn_available():
+        qc, kc, vc = q.contiguous(), k.contiguous(), v.contiguous()
+        out, lse = _op_fwd(qc, kc, vc, float(scale))
+        with torch.no_grad():
+            dout = _op_jvp(
+                qc,
+                kc,
+                vc,
+                dq.contiguous(),
+                dk.contiguous(),
+                dv.contiguous(),
+                out,
+                lse,
+                float(scale),
+            )
+        return out, dout
+    attn_logits = torch.einsum("bhid,bhjd->bhij", q, k) * scale
+    probs = torch.softmax(attn_logits, dim=-1)
+    out = torch.einsum("bhij,bhjd->bhid", probs, v)
+    d_logits = (
+        torch.einsum("bhid,bhjd->bhij", dq, k) + torch.einsum("bhid,bhjd->bhij", q, dk)
+    ) * scale
+    weighted = probs * d_logits
+    d_probs = weighted - probs * weighted.sum(dim=-1, keepdim=True)
+    dout = torch.einsum("bhij,bhjd->bhid", probs, dv) + torch.einsum("bhij,bhjd->bhid", d_probs, v)
+    return out, dout

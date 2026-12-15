@@ -1,9 +1,10 @@
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch import Tensor
 
-from dit_block import DiTBlock
-from embeddings import sinusoidal_emb
+from dit_block import DiTBlock, layernorm_jvp, silu_jvp
+from embeddings import sinusoidal_emb, sinusoidal_emb_with_jvp
 
 
 class SphericalDiT(nn.Module):
@@ -49,3 +50,34 @@ class SphericalDiT(nn.Module):
         for block in self.blocks:
             h = block(h, cond)
         return self.out_proj(self.final_norm(h))
+
+    def forward_jvp(self, x: Tensor, s: Tensor, t: Tensor) -> tuple[Tensor, Tensor]:
+        """Compute `(model(x, s, t), d/dt model(x, s, t))` with plain tensors for torch.compile."""
+        h = self.in_proj(x)
+        dh = torch.zeros_like(h)
+
+        emb_s = sinusoidal_emb(s, self.hidden_dim)
+        emb_t, d_emb_t = sinusoidal_emb_with_jvp(t, self.hidden_dim)
+        c_in = torch.cat([emb_s, emb_t], dim=-1)
+        dc_in = torch.cat([torch.zeros_like(emb_s), d_emb_t], dim=-1)
+
+        l0, l1, l2 = self.time_mlp[0], self.time_mlp[2], self.time_mlp[4]
+        assert isinstance(l0, nn.Linear) and isinstance(l1, nn.Linear) and isinstance(l2, nn.Linear)
+        c0 = l0(c_in)
+        dc0 = F.linear(dc_in, l0.weight)
+        c0, dc0 = silu_jvp(c0, dc0)
+        c1 = l1(c0)
+        dc1 = F.linear(dc0, l1.weight)
+        c1, dc1 = silu_jvp(c1, dc1)
+        cond = l2(c1)
+        dcond = F.linear(dc1, l2.weight)
+
+        for block in self.blocks:
+            h, dh = block.forward_jvp(h, dh, cond, dcond)
+
+        fn_out, dfn_out = layernorm_jvp(
+            h, dh, self.final_norm.eps, self.final_norm.weight, self.final_norm.bias
+        )
+        v = self.out_proj(fn_out)
+        dv = F.linear(dfn_out, self.out_proj.weight)
+        return v, dv

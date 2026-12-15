@@ -51,10 +51,7 @@ def loss_core(
 
     # Official Genentech slim-lsd (stopgrad_type='simp'): live `model` in JVP (no EMA delay),
     # stopgrad on dv_dt and target v_tt, plus adaptive flowmap weighting (p=0.75, eps=1e-3).
-    def fn_t(t_in: Tensor) -> Tensor:
-        return model(x_s, s_o, t_in)
-
-    v_st, dv_dt = torch.func.jvp(fn_t, (t_o,), (torch.ones_like(t_o),))
+    v_st, dv_dt = model.forward_jvp(x_s, s_o, t_o)
     left = v_st + (t_v_o - s_v) * dv_dt.detach()
     with torch.no_grad():
         X_st = x_s + (t_v_o - s_v) * v_st.detach()

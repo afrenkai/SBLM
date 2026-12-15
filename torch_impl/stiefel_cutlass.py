@@ -1,28 +1,3 @@
-"""Jacobi-Cholesky-QR Stiefel retraction with JIT CUDA C++ / Tensor Core kernels.
-
-Supports Turing (SM75 / T4), Ampere (SM80), Hopper (SM90), and Blackwell (SM100)
-via PyTorch's ``load_inline`` CUDA C++ extension + cuBLAS Tensor Cores, with an
-automatic PyTorch fallback if ``nvcc`` is unavailable.
-
-For StiefelMuon steps ``M = W - lr * D`` where ``W^T W = I_n`` and ``D`` is
-tangent with ``||D||_2 <= 1``, the Gram matrix satisfies:
-
-    G = M^T M = I_n + lr^2 D^T D,   kappa(G) <= 1 + lr^2.
-
-Because ``G`` is already O(lr^2)-close to ``I_n``:
-1. ``L1 = tril(G, -1) + diag(sqrt(diag(G)))`` is O(lr^4)-accurate with 0 GEMMs.
-2. Each Jacobi-Cholesky pass ``G - L L^T`` + diagonal/lower update squares
-   away higher-order error (O(lr^6) after 1 pass, O(lr^10) after 2).
-3. Newton-Schulz inverse ``X <- X (2I - L X)`` starting from ``2I - L``
-   yields ``L^{-1}`` with pure GEMMs, and ``Q = M @ X^T`` matches the positive-
-   diagonal QR factor without calling cuSOLVER ``geqrf``/``orgqr`` or ``trsm``.
-
-The ``cutlass_tc`` backend additionally decomposes ``M = M_hi + M_lo`` into two
-low-precision halves (``float16`` on SM75 Turing / ``bfloat16`` on SM80+) and
-factors ``L = I_n + Delta`` / ``X = I_n + Phi`` in perturbation form so all
-batched GEMMs execute on Tensor Cores with FP32 accumulation.
-"""
-
 from __future__ import annotations
 
 import ctypes
@@ -365,8 +340,9 @@ def _load_cuda_ext():
                 break
         from torch.utils.cpp_extension import load_inline
 
+        major, minor = torch.cuda.get_device_capability()
         _CUDA_EXT = load_inline(
-            name="stiefel_jacobi_cuda_ext",
+            name=f"stiefel_jacobi_cuda_ext_sm{major}{minor}",
             cpp_sources=_CPP_SRC,
             cuda_sources=_CUDA_SRC,
             functions=[

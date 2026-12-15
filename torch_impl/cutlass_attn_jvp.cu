@@ -15,8 +15,7 @@ constexpr int kBM = 16;
 constexpr int kBN = 16;
 constexpr int kLanes = 8;
 constexpr int kThreads = kBM * kLanes;  // 128 threads (4 warps)
-constexpr int kMaxD = 128;
-constexpr int kMaxK = kMaxD / kLanes;   // 16 elements per thread
+constexpr int kMaxAllowedD = 128;
 
 __device__ __forceinline__ float warp_reduce_sum_8(float val) {
   val += __shfl_xor_sync(0xffffffff, val, 4);
@@ -25,7 +24,7 @@ __device__ __forceinline__ float warp_reduce_sum_8(float val) {
   return val;
 }
 
-template <typename scalar_t>
+template <typename scalar_t, int kMaxD>
 __device__ __forceinline__ void load_kv_tile(
     const scalar_t* __restrict__ src_bh,
     float smem_tile[kBN][kMaxD],
@@ -48,7 +47,7 @@ __device__ __forceinline__ void load_kv_tile(
   }
 }
 
-template <typename scalar_t>
+template <typename scalar_t, int kMaxD>
 __global__ void attn_fwd_kernel(
     const scalar_t* __restrict__ Q,
     const scalar_t* __restrict__ K,
@@ -58,6 +57,7 @@ __global__ void attn_fwd_kernel(
     int L,
     int D,
     float scale) {
+  constexpr int kMaxK = kMaxD / kLanes;
   const int bh = blockIdx.y;
   const int row_base = blockIdx.x * kBM;
   const int row_local = threadIdx.x / kLanes;
@@ -94,8 +94,8 @@ __global__ void attn_fwd_kernel(
   float l_i = 0.0f;
 
   for (int tile_start = 0; tile_start < L; tile_start += kBN) {
-    load_kv_tile(k_bh, sK, tile_start, L, D);
-    load_kv_tile(v_bh, sV, tile_start, L, D);
+    load_kv_tile<scalar_t, kMaxD>(k_bh, sK, tile_start, L, D);
+    load_kv_tile<scalar_t, kMaxD>(v_bh, sV, tile_start, L, D);
     __syncthreads();
 
     const int tile_len = min(kBN, L - tile_start);
@@ -156,7 +156,7 @@ __global__ void attn_fwd_kernel(
   }
 }
 
-template <typename scalar_t>
+template <typename scalar_t, int kMaxD>
 __global__ void attn_jvp_kernel(
     const scalar_t* __restrict__ Q,
     const scalar_t* __restrict__ K,
@@ -170,6 +170,7 @@ __global__ void attn_jvp_kernel(
     int L,
     int D,
     float scale) {
+  constexpr int kMaxK = kMaxD / kLanes;
   const int bh = blockIdx.y;
   const int row_base = blockIdx.x * kBM;
   const int row_local = threadIdx.x / kLanes;
@@ -210,10 +211,10 @@ __global__ void attn_jvp_kernel(
   const float lse_i = (row < L) ? LSE[bh * L + row] : 0.0f;
 
   for (int tile_start = 0; tile_start < L; tile_start += kBN) {
-    load_kv_tile(K + bh_off, sK, tile_start, L, D);
-    load_kv_tile(V + bh_off, sV, tile_start, L, D);
-    load_kv_tile(dK + bh_off, sdK, tile_start, L, D);
-    load_kv_tile(dV + bh_off, sdV, tile_start, L, D);
+    load_kv_tile<scalar_t, kMaxD>(K + bh_off, sK, tile_start, L, D);
+    load_kv_tile<scalar_t, kMaxD>(V + bh_off, sV, tile_start, L, D);
+    load_kv_tile<scalar_t, kMaxD>(dK + bh_off, sdK, tile_start, L, D);
+    load_kv_tile<scalar_t, kMaxD>(dV + bh_off, sdV, tile_start, L, D);
     __syncthreads();
 
     const int tile_len = min(kBN, L - tile_start);
@@ -257,7 +258,7 @@ __global__ void attn_jvp_kernel(
   }
 }
 
-template <typename scalar_t>
+template <typename scalar_t, int kMaxD>
 __global__ void attn_bwd_dq_kernel(
     const scalar_t* __restrict__ Q,
     const scalar_t* __restrict__ K,
@@ -270,6 +271,7 @@ __global__ void attn_bwd_dq_kernel(
     int L,
     int D,
     float scale) {
+  constexpr int kMaxK = kMaxD / kLanes;
   const int bh = blockIdx.y;
   const int row_base = blockIdx.x * kBM;
   const int row_local = threadIdx.x / kLanes;
@@ -314,8 +316,8 @@ __global__ void attn_bwd_dq_kernel(
   }
 
   for (int tile_start = 0; tile_start < L; tile_start += kBN) {
-    load_kv_tile(K + bh_off, sK, tile_start, L, D);
-    load_kv_tile(V + bh_off, sV, tile_start, L, D);
+    load_kv_tile<scalar_t, kMaxD>(K + bh_off, sK, tile_start, L, D);
+    load_kv_tile<scalar_t, kMaxD>(V + bh_off, sV, tile_start, L, D);
     __syncthreads();
 
     const int tile_len = min(kBN, L - tile_start);
@@ -358,7 +360,7 @@ __global__ void attn_bwd_dq_kernel(
   }
 }
 
-template <typename scalar_t>
+template <typename scalar_t, int kMaxD>
 __global__ void attn_bwd_dkv_kernel(
     const scalar_t* __restrict__ Q,
     const scalar_t* __restrict__ K,
@@ -371,6 +373,7 @@ __global__ void attn_bwd_dkv_kernel(
     int L,
     int D,
     float scale) {
+  constexpr int kMaxK = kMaxD / kLanes;
   const int bh = blockIdx.y;
   const int col_base = blockIdx.x * kBN;
   const int col_local = threadIdx.x / kLanes;
@@ -412,8 +415,8 @@ __global__ void attn_bwd_dkv_kernel(
   }
 
   for (int tile_start = 0; tile_start < L; tile_start += kBM) {
-    load_kv_tile(Q + bh_off, sQ, tile_start, L, D);
-    load_kv_tile(gO + bh_off, sgO, tile_start, L, D);
+    load_kv_tile<scalar_t, kMaxD>(Q + bh_off, sQ, tile_start, L, D);
+    load_kv_tile<scalar_t, kMaxD>(gO + bh_off, sgO, tile_start, L, D);
     if (threadIdx.x < kBM) {
       const int g_m = tile_start + threadIdx.x;
       sLSE[threadIdx.x] = (g_m < L) ? LSE[bh * L + g_m] : 0.0f;
@@ -472,11 +475,22 @@ __global__ void attn_bwd_dkv_kernel(
       AT_DISPATCH_CASE(at::ScalarType::Half, __VA_ARGS__)                   \
       AT_DISPATCH_CASE(at::ScalarType::BFloat16, __VA_ARGS__))
 
+#define DISPATCH_HEAD_DIM(D, ...)                                            \
+  do {                                                                       \
+    if ((D) <= 64) {                                                         \
+      constexpr int kMaxD = 64;                                              \
+      __VA_ARGS__();                                                         \
+    } else {                                                                 \
+      constexpr int kMaxD = 128;                                             \
+      __VA_ARGS__();                                                         \
+    }                                                                        \
+  } while (0)
+
 static void check_attn_tensor(const torch::Tensor& t, const char* name) {
   TORCH_CHECK(t.is_cuda(), name, " must be a CUDA tensor");
   TORCH_CHECK(t.is_contiguous(), name, " must be contiguous");
   TORCH_CHECK(t.dim() == 4, name, " must have shape [B, H, L, D]");
-  TORCH_CHECK(t.size(-1) <= sblm_cutlass::kMaxD, name, " head_dim must be <= 128");
+  TORCH_CHECK(t.size(-1) <= sblm_cutlass::kMaxAllowedD, name, " head_dim must be <= 128");
 }
 
 std::tuple<torch::Tensor, torch::Tensor> cutlass_attn_fwd(
@@ -501,15 +515,17 @@ std::tuple<torch::Tensor, torch::Tensor> cutlass_attn_fwd(
   cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
   DISPATCH_ATTN_TYPES(q.scalar_type(), "cutlass_attn_fwd", [&] {
-    sblm_cutlass::attn_fwd_kernel<scalar_t><<<grid, block, 0, stream>>>(
-        q.data_ptr<scalar_t>(),
-        k.data_ptr<scalar_t>(),
-        v.data_ptr<scalar_t>(),
-        out.data_ptr<scalar_t>(),
-        lse.data_ptr<float>(),
-        L,
-        D,
-        static_cast<float>(scale));
+    DISPATCH_HEAD_DIM(D, [&] {
+      sblm_cutlass::attn_fwd_kernel<scalar_t, kMaxD><<<grid, block, 0, stream>>>(
+          q.data_ptr<scalar_t>(),
+          k.data_ptr<scalar_t>(),
+          v.data_ptr<scalar_t>(),
+          out.data_ptr<scalar_t>(),
+          lse.data_ptr<float>(),
+          L,
+          D,
+          static_cast<float>(scale));
+    });
   });
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return {out, lse};
@@ -545,19 +561,21 @@ torch::Tensor cutlass_attn_jvp(
   cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
   DISPATCH_ATTN_TYPES(q.scalar_type(), "cutlass_attn_jvp", [&] {
-    sblm_cutlass::attn_jvp_kernel<scalar_t><<<grid, block, 0, stream>>>(
-        q.data_ptr<scalar_t>(),
-        k.data_ptr<scalar_t>(),
-        v.data_ptr<scalar_t>(),
-        dq.data_ptr<scalar_t>(),
-        dk.data_ptr<scalar_t>(),
-        dv.data_ptr<scalar_t>(),
-        o.data_ptr<scalar_t>(),
-        lse.data_ptr<float>(),
-        dout.data_ptr<scalar_t>(),
-        L,
-        D,
-        static_cast<float>(scale));
+    DISPATCH_HEAD_DIM(D, [&] {
+      sblm_cutlass::attn_jvp_kernel<scalar_t, kMaxD><<<grid, block, 0, stream>>>(
+          q.data_ptr<scalar_t>(),
+          k.data_ptr<scalar_t>(),
+          v.data_ptr<scalar_t>(),
+          dq.data_ptr<scalar_t>(),
+          dk.data_ptr<scalar_t>(),
+          dv.data_ptr<scalar_t>(),
+          o.data_ptr<scalar_t>(),
+          lse.data_ptr<float>(),
+          dout.data_ptr<scalar_t>(),
+          L,
+          D,
+          static_cast<float>(scale));
+    });
   });
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return dout;
@@ -594,30 +612,32 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> cutlass_attn_bwd(
   cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
   DISPATCH_ATTN_TYPES(q.scalar_type(), "cutlass_attn_bwd", [&] {
-    sblm_cutlass::attn_bwd_dq_kernel<scalar_t><<<grid_q, block, 0, stream>>>(
-        q.data_ptr<scalar_t>(),
-        k.data_ptr<scalar_t>(),
-        v.data_ptr<scalar_t>(),
-        o.data_ptr<scalar_t>(),
-        grad_o.data_ptr<scalar_t>(),
-        lse.data_ptr<float>(),
-        grad_q.data_ptr<scalar_t>(),
-        d_vec.data_ptr<float>(),
-        L,
-        D,
-        static_cast<float>(scale));
-    sblm_cutlass::attn_bwd_dkv_kernel<scalar_t><<<grid_kv, block, 0, stream>>>(
-        q.data_ptr<scalar_t>(),
-        k.data_ptr<scalar_t>(),
-        v.data_ptr<scalar_t>(),
-        grad_o.data_ptr<scalar_t>(),
-        lse.data_ptr<float>(),
-        d_vec.data_ptr<float>(),
-        grad_k.data_ptr<scalar_t>(),
-        grad_v.data_ptr<scalar_t>(),
-        L,
-        D,
-        static_cast<float>(scale));
+    DISPATCH_HEAD_DIM(D, [&] {
+      sblm_cutlass::attn_bwd_dq_kernel<scalar_t, kMaxD><<<grid_q, block, 0, stream>>>(
+          q.data_ptr<scalar_t>(),
+          k.data_ptr<scalar_t>(),
+          v.data_ptr<scalar_t>(),
+          o.data_ptr<scalar_t>(),
+          grad_o.data_ptr<scalar_t>(),
+          lse.data_ptr<float>(),
+          grad_q.data_ptr<scalar_t>(),
+          d_vec.data_ptr<float>(),
+          L,
+          D,
+          static_cast<float>(scale));
+      sblm_cutlass::attn_bwd_dkv_kernel<scalar_t, kMaxD><<<grid_kv, block, 0, stream>>>(
+          q.data_ptr<scalar_t>(),
+          k.data_ptr<scalar_t>(),
+          v.data_ptr<scalar_t>(),
+          grad_o.data_ptr<scalar_t>(),
+          lse.data_ptr<float>(),
+          d_vec.data_ptr<float>(),
+          grad_k.data_ptr<scalar_t>(),
+          grad_v.data_ptr<scalar_t>(),
+          L,
+          D,
+          static_cast<float>(scale));
+    });
   });
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return {grad_q, grad_k, grad_v};
