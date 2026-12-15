@@ -30,7 +30,9 @@ dependencies = [
     "jupytext",
     "langdetect",
     "liger-kernel; sys_platform == 'linux'",
+    "lightning",
     "matplotlib",
+    "mauve-text",
     "mcap==1.5.0",
     "modal",
     "multiprocess",
@@ -62,6 +64,7 @@ dependencies = [
     "sqlitedict",
     "tinker",
     "torchmetrics",
+    "torchdata",
     "torchdiffeq",
     "torchcodec==0.17.0",
     "umap-learn",
@@ -85,6 +88,14 @@ dependencies = [
     "huggingface-hub[hf-xet]>=1.33.0",
     "psutil>=7.2.2",
     "hf-transfer",
+    "tiktoken>=0.14.0",
+    "kernels>=0.18.3",
+    "setuptools>=81.0.0",
+    "typing-extensions>=4.16.0",
+    "pot>=0.9.7.post1",
+    "torchsde>=0.2.6",
+    "jax>=0.12.1",
+    "optax>=0.2.9",
 ]
 
 
@@ -108,8 +119,8 @@ ampere = [
     "mamba-ssm",
     "flashinfer-python; sys_platform == 'linux'",
     "flashinfer-cubin; sys_platform == 'linux'",
-    "flashinfer-jit-cache; sys_platform == 'linux'",
-    "gram-newton-schulz-ampere; sys_platform == 'linux'",
+    # "flashinfer-jit-cache; sys_platform == 'linux'",
+    "gram-newton-schulz-ampere[cutlass,triton]; sys_platform == 'linux'",
     "gram-newton-schulz; sys_platform == 'linux'",
     "kernels",
     "dion",
@@ -127,8 +138,8 @@ ampere13 = [
     "mamba-ssm",
     "flashinfer-python; sys_platform == 'linux'",
     "flashinfer-cubin; sys_platform == 'linux'",
-    "flashinfer-jit-cache; sys_platform == 'linux'",
-    "gram-newton-schulz-ampere; sys_platform == 'linux'",
+    # "flashinfer-jit-cache; sys_platform == 'linux'",
+    "gram-newton-schulz-ampere[cutlass,triton]; sys_platform == 'linux'",
     "gram-newton-schulz; sys_platform == 'linux'",
     "kernels",
     "dion",
@@ -160,7 +171,7 @@ no-build-isolation-package = ["gram-newton-schulz"]
 constraint-dependencies = [
     "flashinfer-python==0.6.13",
     "flashinfer-cubin==0.6.13",
-    "flashinfer-jit-cache==0.6.13",
+    # "flashinfer-jit-cache==0.6.13",
 ]
 conflicts = [
     [
@@ -209,10 +220,11 @@ no-lines-before = ["standard-library", "third-party", "first-party", "local-fold
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["configs*", "data*", "evals*", "losses*", "models*", "training*", "transport*", "utils*"]
+include = ["configs*", "data*", "evaluation*", "evals*", "losses*", "models*", "training*", "transport*", "utils*"]
 namespaces = true
 
 [tool.setuptools.package-data]
+models = ["LICENSE.LightningDiT"]
 configs = ["*.yaml", "**/*.yaml"]
 
 [dependency-groups]
@@ -252,10 +264,10 @@ mamba-ssm = [
     { index = "astral-cu129", extra = "ampere", marker = "sys_platform == 'linux'" },
     { index = "astral-cu130", extra = "ampere13", marker = "sys_platform == 'linux'" },
 ]
-flashinfer-jit-cache = [
-    { index = "flashinfer-cu129", extra = "ampere", marker = "sys_platform == 'linux'" },
-    { index = "flashinfer-cu130", extra = "ampere13", marker = "sys_platform == 'linux'" },
-]
+# flashinfer-jit-cache = [
+#     { index = "flashinfer-cu129", extra = "ampere", marker = "sys_platform == 'linux'" },
+#     { index = "flashinfer-cu130", extra = "ampere13", marker = "sys_platform == 'linux'" },
+# ]
 gram-newton-schulz-ampere = { git = "https://github.com/afrenkai/Gram-Newton-Schulz-Ampere.git" }
 dion = { git = "https://github.com/microsoft/dion.git", rev = "71dc64f9fde8c3ee8643431390a16698bf32396f" }
 
