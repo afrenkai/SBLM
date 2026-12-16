@@ -27,18 +27,19 @@ PY=/home/afrenk/SBLM/.venv/bin/python
 nvidia-smi
 
 "$PY" driver_main.py \
-    --vocab-size 4096 \
+    --vocab-size 8192 \
     --seq-len 128 \
     --emb-dim 128 \
     --hidden-dim 512 \
     --depth 12 \
     --n-heads 8 \
     --batch-size 128 \
-    --steps 100000 \
+    --steps 50000 \
     --eval-every 2000 \
     --lr 2e-4 \
     --muon-lr-scale 0.25 \
     --ema-decay 0.999 \
+    --ascii-clean \
     --dataset-size 500000 \
     --optimizer stiefel-muon \
     --qk-norm \

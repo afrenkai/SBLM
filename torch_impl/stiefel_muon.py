@@ -194,16 +194,17 @@ def configure_optimizers(
     muon_cfg: MuonConfig | None = None,
 ) -> list[torch.optim.Optimizer]:
     if muon_cfg is None:
-        return [torch.optim.AdamW(list(model.parameters()) + [emb_weight], lr=lr, weight_decay=weight_decay)]
+        params = [p for p in list(model.parameters()) + [emb_weight] if p.requires_grad]
+        return [torch.optim.AdamW(params, lr=lr, weight_decay=weight_decay)]
 
-    decay, no_decay, matrix_weights = [], [emb_weight], []
+    decay, no_decay, matrix_weights = [], ([emb_weight] if emb_weight.requires_grad else []), []
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
         is_hidden_matrix = (
             p.ndim == 2
             and p.numel() >= muon_cfg.min_elements
-            and not name.startswith(("in_proj", "out_proj", "time_mlp"))
+            and not name.startswith(("in_proj", "out_proj", "time_mlp", "vocab_head"))
             and "adaLN" not in name
         )
         if is_hidden_matrix:

@@ -20,6 +20,21 @@ def train_step(
     generator: torch.Generator | None = None,
     core_fn=None,
     bf16: bool = False,
+    sigma: float = 0.05,
+    diag_frac: float = 0.875,
+    logit_mean: float = 0.0,
+    logit_std: float = 1.0,
+    ce_time_pow: float = 2.0,
+    eps_t: float = 1e-2,
+    unif_weight: float = 0.3,
+    vfm: bool = False,
+    endpoint_mode: str = "none",
+    time_schedule: str = "logit-normal",
+    ctx_mix_prob: float = 0.65,
+    ctx_low: float = 0.10,
+    ctx_high: float = 0.27,
+    low_t_prob: float = 0.0,
+    low_t_max: float = 0.05,
 ) -> tuple[Tensor, tuple[Tensor, Tensor, Tensor, Tensor]]:
     opt_list = optimizers if isinstance(optimizers, list) else [optimizers]
     sched_list = (
@@ -29,16 +44,38 @@ def train_step(
         opt.zero_grad(set_to_none=True)
     with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=bf16 and token_ids.is_cuda):
         loss, aux = loss_fn(
-            model, ema_model, emb_weight, token_ids, generator=generator, core_fn=core_fn
+            model,
+            ema_model,
+            emb_weight,
+            token_ids,
+            sigma=sigma,
+            diag_frac=diag_frac,
+            logit_mean=logit_mean,
+            logit_std=logit_std,
+            ce_time_pow=ce_time_pow,
+            eps_t=eps_t,
+            unif_weight=unif_weight,
+            generator=generator,
+            core_fn=core_fn,
+            vfm=vfm,
+            endpoint_mode=endpoint_mode,
+            time_schedule=time_schedule,
+            ctx_mix_prob=ctx_mix_prob,
+            ctx_low=ctx_low,
+            ctx_high=ctx_high,
+            low_t_prob=low_t_prob,
+            low_t_max=low_t_max,
         )
     loss.backward()
-    nn.utils.clip_grad_norm_(list(model.parameters()) + [emb_weight], grad_clip)
+    clip_params = [p for p in list(model.parameters()) + [emb_weight] if p.requires_grad]
+    nn.utils.clip_grad_norm_(clip_params, grad_clip)
     for opt in opt_list:
         opt.step()
     for sched in sched_list:
         sched.step()
-    with torch.no_grad():
-        emb_weight.copy_(l2_normalize(emb_weight))
+    if emb_weight.requires_grad:
+        with torch.no_grad():
+            emb_weight.copy_(l2_normalize(emb_weight))
     update_ema(ema_model, model, ema_decay)
     return loss.detach(), aux
 
@@ -57,6 +94,21 @@ def train_chunk(
     generator: torch.Generator | None = None,
     core_fn=None,
     bf16: bool = False,
+    sigma: float = 0.05,
+    diag_frac: float = 0.875,
+    logit_mean: float = 0.0,
+    logit_std: float = 1.0,
+    ce_time_pow: float = 2.0,
+    eps_t: float = 1e-2,
+    unif_weight: float = 0.3,
+    vfm: bool = False,
+    endpoint_mode: str = "none",
+    time_schedule: str = "logit-normal",
+    ctx_mix_prob: float = 0.65,
+    ctx_low: float = 0.10,
+    ctx_high: float = 0.27,
+    low_t_prob: float = 0.0,
+    low_t_max: float = 0.05,
 ) -> tuple[float, tuple[float, float, float, float]]:
     model.train()
     ema_model.eval()
@@ -84,6 +136,21 @@ def train_chunk(
             generator=generator,
             core_fn=core_fn,
             bf16=bf16,
+            sigma=sigma,
+            diag_frac=diag_frac,
+            logit_mean=logit_mean,
+            logit_std=logit_std,
+            ce_time_pow=ce_time_pow,
+            eps_t=eps_t,
+            unif_weight=unif_weight,
+            vfm=vfm,
+            endpoint_mode=endpoint_mode,
+            time_schedule=time_schedule,
+            ctx_mix_prob=ctx_mix_prob,
+            ctx_low=ctx_low,
+            ctx_high=ctx_high,
+            low_t_prob=low_t_prob,
+            low_t_max=low_t_max,
         )
         total_loss += loss
         total_diag += l_diag

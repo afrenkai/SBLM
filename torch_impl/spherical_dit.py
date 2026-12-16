@@ -16,6 +16,7 @@ class SphericalDiT(nn.Module):
         n_heads: int = 4,
         seq_len: int = 128,
         qk_norm: bool = False,
+        vocab_size: int = 0,
     ):
         super().__init__()
         self.hidden_dim = h_dim
@@ -38,8 +39,12 @@ class SphericalDiT(nn.Module):
         self.out_proj = nn.Linear(h_dim, emb_dim)
         nn.init.zeros_(self.out_proj.weight)
         nn.init.zeros_(self.out_proj.bias)
+        self.vocab_head = nn.Linear(h_dim, vocab_size) if vocab_size > 0 else None
+        if self.vocab_head is not None:
+            nn.init.zeros_(self.vocab_head.weight)
+            nn.init.zeros_(self.vocab_head.bias)
 
-    def forward(self, x: Tensor, s: Tensor, t: Tensor) -> Tensor:
+    def _encode_features(self, x: Tensor, s: Tensor, t: Tensor) -> Tensor:
         h = self.in_proj(x)
         cond = self.time_mlp(
             torch.cat(
@@ -49,7 +54,14 @@ class SphericalDiT(nn.Module):
         )
         for block in self.blocks:
             h = block(h, cond)
-        return self.out_proj(self.final_norm(h))
+        return self.final_norm(h)
+
+    def forward(self, x: Tensor, s: Tensor, t: Tensor) -> Tensor:
+        return self.out_proj(self._encode_features(x, s, t))
+
+    def forward_logits(self, x: Tensor, s: Tensor, t: Tensor) -> Tensor:
+        assert self.vocab_head is not None, "vocab_head requires vocab_size > 0"
+        return self.vocab_head(self._encode_features(x, s, t))
 
     def forward_jvp(self, x: Tensor, s: Tensor, t: Tensor) -> tuple[Tensor, Tensor]:
         """Compute `(model(x, s, t), d/dt model(x, s, t))` with plain tensors for torch.compile."""

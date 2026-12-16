@@ -10,13 +10,19 @@ import torch
 import torch.nn as nn
 from datasets import load_dataset
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
-
 from bridge_loss import loss_core
 from embeddings import l2_normalize
-from sample_bridge import sample_bridge
+from sample_bridge import make_split_ts, sample_bridge
 from spherical_dit import SphericalDiT
 from stiefel_muon import MuonConfig, configure_optimizers
 from train_dit import train_chunk
+
+
+_ASCII_TABLE = str.maketrans({"“": '"', "”": '"', "‘": "'", "’": "'", "—": "-", "–": "-", "…": "..."})
+
+
+def _clean_ascii(text: str) -> str:
+    return text.translate(_ASCII_TABLE).encode("ascii", "ignore").decode("ascii")
 
 
 def parse_args():
@@ -36,6 +42,8 @@ def parse_args():
     p.add_argument("--dataset-size", type=int, default=20000)
     p.add_argument("--save-samples", type=str, default="")
     p.add_argument("--checkpoint-dir", type=str, default="")
+    p.add_argument("--init-from", type=str, default="")
+    p.add_argument("--save-every", type=int, default=5000)
     p.add_argument("--resume", action="store_true")
     p.add_argument("--optimizer", choices=["adamw", "stiefel-muon", "muon"], default="adamw")
     p.add_argument("--muon-lr-scale", type=float, default=0.25)
@@ -43,6 +51,24 @@ def parse_args():
     p.add_argument("--qk-norm", action="store_true")
     p.add_argument("--compile", action="store_true")
     p.add_argument("--bf16", action="store_true")
+    p.add_argument("--sigma", type=float, default=0.05)
+    p.add_argument("--diag-frac", type=float, default=0.875)
+    p.add_argument("--logit-mean", type=float, default=0.0)
+    p.add_argument("--logit-std", type=float, default=1.0)
+    p.add_argument("--ce-time-pow", type=float, default=2.0)
+    p.add_argument("--ascii-clean", action="store_true")
+    p.add_argument("--pack-docs", action="store_true")
+    p.add_argument("--vfm", action="store_true")
+    p.add_argument("--endpoint-mode", choices=["none", "end-mse", "cat-posterior"], default="none")
+    p.add_argument("--time-schedule", choices=["logit-normal", "ctx-mix"], default="logit-normal")
+    p.add_argument("--ctx-mix-prob", type=float, default=0.65)
+    p.add_argument("--ctx-low", type=float, default=0.10)
+    p.add_argument("--ctx-high", type=float, default=0.27)
+    p.add_argument("--low-t-prob", type=float, default=0.0)
+    p.add_argument("--low-t-max", type=float, default=0.05)
+    p.add_argument("--eps-t", type=float, default=1e-2)
+    p.add_argument("--unif-weight", type=float, default=0.3)
+    p.add_argument("--freeze-emb", action="store_true")
     return p.parse_args()
 
 
@@ -74,6 +100,7 @@ def main():
     print(f"Device: {device} | Config: {vars(args)}")
 
     ds = load_dataset("roneneldan/TinyStories", split=f"train[:{args.dataset_size}]")
+    texts = [_clean_ascii(t) for t in ds["text"]] if args.ascii_clean else ds["text"]
     ckpt_dir = Path(args.checkpoint_dir) if args.checkpoint_dir else None
     tok_path = (ckpt_dir / "tokenizer.json") if ckpt_dir is not None else None
     if args.resume and tok_path is not None and tok_path.exists():
@@ -83,22 +110,40 @@ def main():
         tokenizer.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
         tokenizer.decoder = decoders.ByteLevel()
         trainer = trainers.BpeTrainer(
-            vocab_size=args.vocab_size, special_tokens=["<PAD>", "<UNK>"]
+            vocab_size=args.vocab_size, special_tokens=["<PAD>", "<UNK>", "<EOS>"]
         )
-        tokenizer.train_from_iterator(ds["text"], trainer=trainer)
+        tokenizer.train_from_iterator(texts, trainer=trainer)
     pad_id = tokenizer.token_to_id("<PAD>")
+    eos_id = tokenizer.token_to_id("<EOS>")
 
-    all_ids = np.full((len(ds), args.seq_len), pad_id, dtype=np.int64)
-    for idx, enc in enumerate(tokenizer.encode_batch(ds["text"])):
-        toks = enc.ids[: args.seq_len]
-        all_ids[idx, : len(toks)] = toks
+    encoded = tokenizer.encode_batch(texts)
+    if args.pack_docs:
+        stream: list[int] = []
+        for enc in encoded:
+            stream.extend(enc.ids)
+            if eos_id is not None:
+                stream.append(eos_id)
+        n_seqs = len(stream) // args.seq_len
+        all_ids = np.asarray(stream[: n_seqs * args.seq_len], dtype=np.int64).reshape(
+            n_seqs, args.seq_len
+        )
+    else:
+        all_ids = np.full((len(encoded), args.seq_len), pad_id, dtype=np.int64)
+        for idx, enc in enumerate(encoded):
+            toks = enc.ids[: args.seq_len]
+            all_ids[idx, : len(toks)] = toks
     all_ids_t = torch.from_numpy(all_ids).to(device)
+    flat_counts = torch.bincount(all_ids_t.reshape(-1), minlength=args.vocab_size).float()
+    tok_probs = flat_counts / flat_counts.sum().clamp_min(1.0)
+    log_prior = torch.log((flat_counts + 1e-3) / (flat_counts.sum() + 1e-3 * args.vocab_size))
+    rare_vocab_mask = tok_probs < 1.56e-5
+    freq_vocab_mask = tok_probs >= 3.9e-4
 
     torch.manual_seed(67)
     gen = torch.Generator(device=device).manual_seed(67)
 
     emb_init = l2_normalize(torch.randn((args.vocab_size, args.emb_dim), device=device, generator=gen))
-    emb_weight = nn.Parameter(emb_init)
+    emb_weight = nn.Parameter(emb_init, requires_grad=not args.freeze_emb)
 
     model = SphericalDiT(
         emb_dim=args.emb_dim,
@@ -107,6 +152,7 @@ def main():
         n_heads=args.n_heads,
         seq_len=args.seq_len,
         qk_norm=args.qk_norm,
+        vocab_size=(args.vocab_size if args.endpoint_mode == "cat-posterior" else 0),
     ).to(device)
     muon_cfg = None
     if args.optimizer == "stiefel-muon":
@@ -149,6 +195,13 @@ def main():
                 gen.set_state(ckpt["gen_state"].cpu())
             start_chunk = ckpt["chunk_idx"] + 1
             print(f"Resumed from {latest_ckpt} at step {ckpt['step']}", flush=True)
+    if args.init_from and start_chunk == 1:
+        init_ckpt = torch.load(args.init_from, map_location=device, weights_only=False)
+        sd = {k.removeprefix("_orig_mod."): v for k, v in init_ckpt["model"].items()}
+        getattr(model, "_orig_mod", model).load_state_dict(sd)
+        ema_model.load_state_dict(init_ckpt["ema_model"])
+        emb_weight.data.copy_(init_ckpt["emb_weight"])
+        print(f"Initialized weights from {args.init_from} (fresh optimizers & LR)", flush=True)
 
     t_start = time.time()
 
@@ -166,16 +219,37 @@ def main():
             generator=gen,
             core_fn=core_fn,
             bf16=args.bf16,
+            sigma=args.sigma,
+            diag_frac=args.diag_frac,
+            logit_mean=args.logit_mean,
+            logit_std=args.logit_std,
+            ce_time_pow=args.ce_time_pow,
+            eps_t=args.eps_t,
+            unif_weight=(0.0 if args.freeze_emb else args.unif_weight),
+            vfm=args.vfm,
+            endpoint_mode=args.endpoint_mode,
+            time_schedule=args.time_schedule,
+            ctx_mix_prob=args.ctx_mix_prob,
+            ctx_low=args.ctx_low,
+            ctx_high=args.ctx_high,
+            low_t_prob=args.low_t_prob,
+            low_t_max=args.low_t_max,
         )
         step = chunk_idx * chunk_size
         elapsed = time.time() - t_start
         cur_lr = schedulers[0].get_last_lr()[0]
         raw_model = getattr(model, "_orig_mod", model)
         out_norm = raw_model.out_proj.weight.detach().float().norm().item()
+        hemi_cos = float("nan")
+        if rare_vocab_mask.any() and freq_vocab_mask.any():
+            en = l2_normalize(emb_weight.detach().float())
+            mu_r = l2_normalize(en[rare_vocab_mask].mean(dim=0, keepdim=True))
+            mu_f = l2_normalize(en[freq_vocab_mask].mean(dim=0, keepdim=True))
+            hemi_cos = float(mu_r @ mu_f.T)
         print(
             f"Step {step:6d} ({elapsed:6.1f}s) | Loss: {loss:.4f} "
             f"(diag={l_diag:.4f}, slim={l_slim:.4f}, ce={l_ce:.4f}, unif={l_unif:.4f}) "
-            f"| lr={cur_lr:.2e} out={out_norm:.2f}",
+            f"| lr={cur_lr:.2e} out={out_norm:.2f} hemi={hemi_cos:+.3f}",
             flush=True,
         )
         if not math.isfinite(loss):
@@ -197,51 +271,82 @@ def main():
                 tmp_ckpt,
             )
             os.replace(tmp_ckpt, ckpt_dir / "latest.pt")
+            if args.save_every > 0 and step % args.save_every == 0:
+                torch.save(
+                    {
+                        "step": step,
+                        "chunk_idx": chunk_idx,
+                        "model": raw_model.state_dict(),
+                        "ema_model": ema_model.state_dict(),
+                        "emb_weight": emb_weight.detach().cpu(),
+                        "args": vars(args),
+                    },
+                    ckpt_dir / f"step_{step}.pt",
+                )
         if step % (chunk_size * 2) == 0 or step == args.steps:
-            preview_gen = torch.Generator(device=device).manual_seed(99)
-            preview_ode = sample_bridge(
+            ts_24_8 = make_split_ts(24, 8, split_t=0.35)
+            eval_mode = "diag" if args.endpoint_mode != "none" else "end"
+            preview_raw, preview_states = sample_bridge(
                 ema_model,
                 emb_weight,
                 batch_size=1,
                 seq_len=args.seq_len,
-                n_steps=8,
+                sigma=args.sigma,
                 stochastic=False,
-                generator=preview_gen,
-            )
-            preview_sb = sample_bridge(
-                ema_model,
-                emb_weight,
-                batch_size=1,
-                seq_len=args.seq_len,
-                n_steps=16,
-                stochastic=True,
                 generator=torch.Generator(device=device).manual_seed(99),
+                vfm=args.vfm,
+                ts=ts_24_8,
+                t_eval_mode=eval_mode,
+                endpoint_mode=args.endpoint_mode,
+                return_states=True,
             )
-            ode_text = tokenizer.decode(preview_ode[0].tolist())
-            sb_text = tokenizer.decode(preview_sb[0].tolist())
-            print(f"  [Preview ODE-8]        {ode_text}", flush=True)
-            print(f"  [Preview Stochastic-16] {sb_text}", flush=True)
+            raw_text = tokenizer.decode(preview_raw[0].tolist())
+            unres = float((preview_states.norm(dim=-1) < 0.90).float().mean())
+            print(f"  [Preview EndEuler24/8 Raw Cosine (unres={unres:.2f})] {raw_text}", flush=True)
+            if args.endpoint_mode == "cat-posterior":
+                preview_post = sample_bridge(
+                    ema_model,
+                    emb_weight,
+                    batch_size=1,
+                    seq_len=args.seq_len,
+                    sigma=args.sigma,
+                    stochastic=False,
+                    generator=torch.Generator(device=device).manual_seed(99),
+                    ts=ts_24_8,
+                    t_eval_mode=eval_mode,
+                    endpoint_mode=args.endpoint_mode,
+                    decode_mode="posterior",
+                )
+                post_text = tokenizer.decode(preview_post[0].tolist())
+                print(f"  [Preview EndEuler24/8 Posterior]                 {post_text}", flush=True)
             if ckpt_dir is not None:
                 with open(ckpt_dir / "previews.jsonl", "a") as pf:
-                    pf.write(json.dumps({"step": step, "loss": loss, "ode_8": ode_text, "stochastic_16": sb_text}) + "\n")
+                    pf.write(json.dumps({"step": step, "loss": loss, "unres": unres, "hemi": hemi_cos, "raw": raw_text}) + "\n")
 
+    ts_24_8 = make_split_ts(24, 8, split_t=0.35)
+    eval_mode = "diag" if args.endpoint_mode != "none" else "end"
+    sample_cfgs = [
+        ("EndEuler_24_8_raw", dict(stochastic=False, ts=ts_24_8, t_eval_mode=eval_mode, endpoint_mode=args.endpoint_mode)),
+        ("PFODE_24_8_raw", dict(stochastic=False, ts=ts_24_8, t_eval_mode=eval_mode, endpoint_mode=args.endpoint_mode, drift_mode="pf-ode")),
+        ("EulerMaruyama_24_8_raw", dict(stochastic=True, ts=ts_24_8, t_eval_mode=eval_mode, endpoint_mode=args.endpoint_mode, sde_mode="euler-maruyama")),
+        ("ApproxBridgeSDE_24_8_raw", dict(stochastic=True, ts=ts_24_8, t_eval_mode=eval_mode, endpoint_mode=args.endpoint_mode, sde_mode="cond-bridge")),
+    ]
+    if args.endpoint_mode == "cat-posterior":
+        sample_cfgs.append(
+            ("EndEuler_24_8_posterior", dict(stochastic=False, ts=ts_24_8, t_eval_mode=eval_mode, endpoint_mode=args.endpoint_mode, decode_mode="posterior"))
+        )
     samples_by_nfe = {}
-    for label, n_steps, stochastic in [
-        ("ODE_8", 8, False),
-        ("ODE_1", 1, False),
-        ("Stochastic_8", 8, True),
-        ("Stochastic_16", 16, True),
-        ("Stochastic_32", 32, True),
-    ]:
+    for label, kw in sample_cfgs:
         sample_gen = torch.Generator(device=device).manual_seed(99)
         gen_ids = sample_bridge(
             ema_model,
             emb_weight,
-            batch_size=16,
+            batch_size=64,
             seq_len=args.seq_len,
-            n_steps=n_steps,
-            stochastic=stochastic,
+            sigma=args.sigma,
             generator=sample_gen,
+            vfm=args.vfm,
+            **kw,
         )
         texts = [tokenizer.decode(seq) for seq in gen_ids.tolist()]
         samples_by_nfe[label] = texts
